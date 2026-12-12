@@ -9,7 +9,7 @@ import json
 import os
 import sys
 from typing import Dict, Any, Optional
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 import uvicorn
@@ -22,6 +22,7 @@ if REPO_ROOT not in sys.path:
 
 # Import the existing MCP server components
 from mcp_server.server import mcp, use_memory_agent
+from mcp_server.http_auth import BIND_HOST, CORS_OPTIONS, require_bearer_token, warn_if_token_missing
 
 class MCPHTTPWrapper:
     """HTTP wrapper for the existing stdio MCP server."""
@@ -37,19 +38,7 @@ class MCPHTTPWrapper:
     
     def setup_middleware(self):
         """Setup CORS and other middleware."""
-        self.app.add_middleware(
-            CORSMiddleware,
-            allow_origins=[
-                "*",  # Allow all origins for ngrok compatibility
-                "https://chatgpt.com",
-                "https://*.chatgpt.com", 
-                "https://chat.openai.com"
-            ],
-            allow_credentials=True,
-            allow_methods=["GET", "POST", "OPTIONS"],
-            allow_headers=["*"],
-            expose_headers=["*"]
-        )
+        self.app.add_middleware(CORSMiddleware, **CORS_OPTIONS)
     
     def setup_routes(self):
         """Setup HTTP routes that mirror MCP functionality."""
@@ -113,17 +102,29 @@ class MCPHTTPWrapper:
                 "success": True
             }
         
-        @self.app.post("/v1/tools/use_memory_agent")
-        async def execute_memory_agent_v1(request_data: dict):
+        # The body is parsed inside the handler so the token check runs before any body handling.
+        async def _read_request_data(request: Request) -> dict:
+            try:
+                data = await request.json()
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Request body must be valid JSON")
+            if not isinstance(data, dict):
+                raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+            return data
+        
+        @self.app.post("/v1/tools/use_memory_agent", dependencies=[Depends(require_bearer_token)])
+        async def execute_memory_agent_v1(request: Request):
             """Execute the memory agent tool - MCP protocol endpoint."""
+            request_data = await _read_request_data(request)
             try:
                 return await _execute_memory_agent_logic(request_data)
             except Exception as e:
                 raise HTTPException(status_code=500, detail=f"Error executing memory agent: {str(e)}")
         
-        @self.app.post("/tools/use_memory_agent")
-        async def execute_memory_agent(request_data: dict):
+        @self.app.post("/tools/use_memory_agent", dependencies=[Depends(require_bearer_token)])
+        async def execute_memory_agent(request: Request):
             """Execute the memory agent tool."""
+            request_data = await _read_request_data(request)
             try:
                 return await _execute_memory_agent_logic(request_data)
             except Exception as e:
@@ -155,11 +156,13 @@ if __name__ == "__main__":
     print()
     print("🌍 Once running, use ngrok to expose for ChatGPT:")
     print("  ngrok http 8080")
+    print("🔑 Tool calls require: Authorization: Bearer $MEM_AGENT_HTTP_TOKEN")
     print()
+    warn_if_token_missing()
     
     uvicorn.run(
         app,
-        host="0.0.0.0",  # Allow external access via ngrok
+        host=BIND_HOST,
         port=8080,
         log_level="info"
     )

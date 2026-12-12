@@ -9,7 +9,7 @@ import json
 import os
 import sys
 from typing import Dict, Any, Optional, List
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, Response
 import uvicorn
@@ -22,6 +22,7 @@ if REPO_ROOT not in sys.path:
 # Import the core components from the agent package
 import platform
 from agent import Agent
+from mcp_server.http_auth import BIND_HOST, CORS_OPTIONS, require_bearer_token, warn_if_token_missing
 
 # Import settings
 try:
@@ -111,13 +112,7 @@ class MCPServer:
     
     def setup_middleware(self):
         """Setup CORS and other middleware."""
-        self.app.add_middleware(
-            CORSMiddleware,
-            allow_origins=["*"],
-            allow_credentials=True,
-            allow_methods=["*"],
-            allow_headers=["*"],
-        )
+        self.app.add_middleware(CORSMiddleware, **CORS_OPTIONS)
     
     async def handle_mcp_request(self, data: dict):
         """Handle MCP JSON-RPC requests."""
@@ -206,7 +201,7 @@ class MCPServer:
     def setup_routes(self):
         """Setup MCP protocol routes."""
         
-        @self.app.post("/")
+        @self.app.post("/", dependencies=[Depends(require_bearer_token)])
         async def root_post(request: Request):
             """Handle POST requests to root - ChatGPT posts here."""
             print("🔍 Received POST to root")
@@ -221,7 +216,7 @@ class MCPServer:
                 return {"error": str(e)}
         
         
-        @self.app.post("/mcp")
+        @self.app.post("/mcp", dependencies=[Depends(require_bearer_token)])
         async def mcp_endpoint(request: Request):
             """Main MCP endpoint for ChatGPT integration."""
             try:
@@ -247,18 +242,6 @@ class MCPServer:
         async def root_head():
             """Handle HEAD requests from ChatGPT."""
             return Response(status_code=200)
-        
-        @self.app.options("/mcp")
-        async def mcp_options():
-            """Handle OPTIONS requests for CORS preflight."""
-            return Response(
-                status_code=200,
-                headers={
-                    "Access-Control-Allow-Origin": "*",
-                    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-                    "Access-Control-Allow-Headers": "Content-Type, Authorization",
-                }
-            )
         
         @self.app.get("/mcp")
         async def mcp_get():
@@ -294,11 +277,13 @@ if __name__ == "__main__":
     print("  1. ngrok http 8081")
     print("  2. Add ngrok URL + '/mcp' to ChatGPT")
     print("  3. Protocol: HTTP (not SSE)")
+    print("  4. Authentication: bearer token = the value of MEM_AGENT_HTTP_TOKEN")
     print()
+    warn_if_token_missing()
     
     uvicorn.run(
         app,
-        host="0.0.0.0",
+        host=BIND_HOST,
         port=8081,  # Different port to avoid conflicts
         log_level="info"
     )

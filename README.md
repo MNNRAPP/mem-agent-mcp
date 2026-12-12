@@ -360,8 +360,14 @@ make run-agent  # Start local vLLM/MLX model server
 
 **Start MCP-Compliant HTTP Server:**
 ```bash
-make serve-mcp-http  # Starts server on localhost:8081/mcp
+export MEM_AGENT_HTTP_TOKEN="$(openssl rand -hex 32)"  # Required: every tool call must present this token
+make serve-mcp-http  # Starts server on 127.0.0.1:8081/mcp
 ```
+
+The HTTP and SSE servers listen on `127.0.0.1` only and refuse every request to their MCP/tool
+endpoints unless it carries `Authorization: Bearer <MEM_AGENT_HTTP_TOKEN>`. If the variable is
+unset, all tool calls are refused. Browser cross-origin access is limited to `https://chatgpt.com`
+and `https://chat.openai.com`.
 
 **Expose with ngrok (separate terminal):**
 ```bash
@@ -375,7 +381,7 @@ ngrok http 8081  # Copy the forwarding URL
    - **Name**: `mem-agent`
    - **URL**: `https://your-ngrok-url.ngrok.io/mcp`
    - **Protocol**: HTTP
-   - **Authentication**: None
+   - **Authentication**: Bearer token, set to the value of `MEM_AGENT_HTTP_TOKEN`
 
 **Usage in ChatGPT:**
 Select **Developer mode** → Choose `mem-agent` connector → Ask questions like:
