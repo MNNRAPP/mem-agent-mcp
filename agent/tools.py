@@ -86,15 +86,15 @@ def create_file(file_path: str, content: str = "") -> bool:
             return True
         else:
             os.remove(temp_file_path)
-            raise Exception(f"File {file_path} is too large to create")
-    except Exception as e:
+            return False
+    except Exception:
         # Clean up temp file if it exists
         if temp_file_path and os.path.exists(temp_file_path):
             try:
                 os.remove(temp_file_path)
-            except Exception as e:
-                raise Exception(f"Error removing temp file {temp_file_path}: {e}")
-        raise Exception(f"Error creating file {file_path}: {e}")
+            except Exception:
+                pass
+        return False
     
 def create_dir(dir_path: str) -> bool:
     """
