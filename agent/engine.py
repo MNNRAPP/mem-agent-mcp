@@ -1,200 +1,492 @@
-import builtins
+"""
+Runner for the Python blocks the model writes.
+
+Model output is never handed to ``exec``. The block is parsed with ``ast`` and
+walked by a small interpreter that understands only literals, variables,
+f-strings, simple control flow, a few harmless builtins and methods, and
+calls to the memory functions. Imports, attribute access other than the
+listed methods, function definitions, and every other construct are refused.
+Path arguments to memory functions are resolved and must stay inside the
+memory directory. The interpreter runs in a child process and reports back as
+JSON, so the parent never deserializes objects the child could forge.
+"""
+
+import ast
 import importlib
+import inspect
+import json
 import logging
+import operator
 import os
-import sys
-import traceback
-import types
-import pickle
 import subprocess
-import base64
+import sys
 
 from agent.settings import SANDBOX_TIMEOUT
 
-# Configure a logger for the sandbox (in real use, configure handlers/level as needed)
 logger = logging.getLogger(__name__)
-logger.setLevel(logging.INFO)  # or DEBUG for more verbosity
+logger.setLevel(logging.INFO)
+
+MAX_SEQUENCE_LENGTH = 10_000_000
+MAX_LOOP_ITERATIONS = 100_000
 
 
-def _run_user_code(
-    code: str,
-    allow_installs: bool,
-    allowed_path: str,
-    blacklist: list,
-    available_functions: dict,
-    log: bool = False,
-) -> tuple[dict, str]:
-    """
-    Execute code under sandboxed conditions (limited file access, optional installs,
-    and blacklisting) and return the resulting locals and an error message.
-    """
-    try:
-        # Optional: apply working directory and file access restriction
-        if allowed_path:
-            allowed = os.path.abspath(allowed_path)
-            try:
-                os.chdir(allowed)  # Change working dir to the allowed_path
-            except Exception as e:
-                # If we cannot chdir, log but continue (the open wrapper will still enforce path)
-                logger.warning(
-                    "Could not change working directory to %s: %s", allowed, e
-                )
-            # Wrap builtins.open to restrict file access
-            orig_open = builtins.open
+class SandboxViolation(Exception):
+    """Raised when model code uses a construct or path the runner refuses."""
 
-            def secure_open(file, *args, **kwargs):
-                """Open that restricts file access to allowed_path."""
-                # If file is a file object or path-like, get its string path
-                path = (
-                    file if isinstance(file, str) else getattr(file, "name", str(file))
-                )
-                full_path = os.path.abspath(path if path is not None else "")
-                if not full_path.startswith(allowed):
-                    raise PermissionError(
-                        f"Access to '{full_path}' is denied by sandbox."
-                    )
-                return orig_open(file, *args, **kwargs)
 
-            builtins.open = secure_open
+_SAFE_BUILTINS = {
+    "len": len,
+    "str": str,
+    "int": int,
+    "float": float,
+    "bool": bool,
+    "list": list,
+    "dict": dict,
+    "tuple": tuple,
+    "set": set,
+    "sorted": sorted,
+    "min": min,
+    "max": max,
+    "sum": sum,
+    "abs": abs,
+    "round": round,
+    "any": any,
+    "all": all,
+    "enumerate": enumerate,
+    "zip": zip,
+    "range": range,
+    "reversed": reversed,
+}
 
-            # Optionally, restrict other file-related functions (remove, rename, etc.) similarly
-            # We'll patch a couple of common ones as an example:
-            orig_remove = os.remove
+_SAFE_METHODS = {
+    str: {
+        "strip", "lstrip", "rstrip", "split", "rsplit", "splitlines", "lower",
+        "upper", "title", "capitalize", "replace", "startswith", "endswith",
+        "find", "rfind", "index", "rindex", "count", "join", "isdigit",
+        "isalpha", "isalnum", "isspace", "partition", "rpartition",
+    },
+    list: {
+        "append", "extend", "insert", "pop", "remove", "index", "count",
+        "reverse", "copy",
+    },
+    dict: {"get", "keys", "values", "items", "update", "pop", "setdefault", "copy"},
+    set: {"add", "discard", "remove", "union", "intersection", "difference", "copy"},
+    tuple: {"index", "count"},
+}
 
-            def secure_remove(path, *args, **kwargs):
-                full_path = os.path.abspath(path)
-                if not full_path.startswith(allowed):
-                    raise PermissionError(
-                        f"Removal of '{full_path}' is denied by sandbox."
-                    )
-                return orig_remove(path, *args, **kwargs)
+_BIN_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+}
 
-            os.remove = secure_remove
+_UNARY_OPS = {
+    ast.Not: operator.not_,
+    ast.USub: operator.neg,
+    ast.UAdd: operator.pos,
+}
 
-            orig_rename = os.rename
+_CMP_OPS = {
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
+    ast.In: lambda a, b: a in b,
+    ast.NotIn: lambda a, b: a not in b,
+    ast.Is: operator.is_,
+    ast.IsNot: operator.is_not,
+}
 
-            def secure_rename(src, dst, *args, **kwargs):
-                full_src = os.path.abspath(src)
-                full_dst = os.path.abspath(dst)
-                if not full_src.startswith(allowed) or not full_dst.startswith(allowed):
-                    raise PermissionError(
-                        "Rename operation outside allowed path is denied by sandbox."
-                    )
-                return orig_rename(src, dst, *args, **kwargs)
+_DATA_TYPES = (str, int, float, bool, type(None), list, dict, tuple, set)
 
-            os.rename = secure_rename
 
-        # Apply blacklist restrictions by removing or disabling blacklisted builtins or attributes
-        if blacklist:
-            for name in blacklist:
-                # If the name has a dot, like "os.system", handle module attributes
-                if "." in name:
-                    mod_name, attr_name = name.split(".", 1)
-                    try:
-                        mod_obj = importlib.import_module(mod_name)
-                    except ImportError:
-                        mod_obj = None
-                    # If module is imported in sandbox, remove the attribute
-                    if mod_obj and hasattr(mod_obj, attr_name):
-                        try:
-                            setattr(
-                                mod_obj, attr_name, None
-                            )  # simple way: nullify the attribute
-                        except Exception:
-                            pass  # if we cannot set it, ignore (might be read-only)
-                else:
-                    # It's a built-in or global name; remove from builtins if present
-                    if name in builtins.__dict__:
-                        builtins.__dict__[name] = (
-                            None  # or we could del, but setting None prevents use
-                        )
-            # Additionally, we can ensure __builtins__ in the exec env doesn't contain them (handled below in exec)
+class _Break(Exception):
+    pass
 
-        # If allowed, handle package installations inside sandbox (in case code itself triggers ImportError)
-        if allow_installs:
-            # We will install missing imports on the fly during execution if an ImportError occurs.
-            # One approach: wrap __import__ to catch failed imports and pip install.
-            orig_import = builtins.__import__
 
-            def custom_import(name, globals=None, locals=None, fromlist=(), level=0):
-                try:
-                    return orig_import(name, globals, locals, fromlist, level)
-                except ImportError as e:
-                    pkg = name.split(".")[0]
-                    logger.info(
-                        "Sandbox: attempting to install missing package '%s'", pkg
-                    )
-                    try:
-                        subprocess.run(
-                            [sys.executable, "-m", "pip", "install", pkg],
-                            check=True,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                        )
-                    except Exception as inst_err:
-                        # If installation fails, re-raise the original ImportError
-                        logger.error(
-                            "Sandbox: failed to install package %s: %s", pkg, inst_err
-                        )
-                        raise e
-                    # Retry the import after installation
-                    return orig_import(name, globals, locals, fromlist, level)
+class _Continue(Exception):
+    pass
 
-            builtins.__import__ = custom_import
 
-        # Prepare an isolated execution namespace. We use an empty globals dict with a fresh builtins.
-        exec_globals = {"__builtins__": builtins.__dict__}
+def _is_within(path: str, root: str) -> bool:
+    return os.path.commonpath([path, root]) == root
 
-        # Add any provided functions to the execution environment
-        if available_functions:
-            exec_globals.update(available_functions)
 
-        exec_locals = {}  # local variables will be collected here
+class _MemoryTool:
+    """A memory function whose path arguments are confined to the memory root."""
 
-        error_msg = None
-        try:
-            exec(code, exec_globals, exec_locals)  # Execute the user's code
-        except Exception as e:
-            # Catch any exception and format it
-            tb = traceback.format_exc()
-            error_msg = f"Exception in sandboxed code:\n{tb}"
-            if log:
-                logger.error("Sandbox: code raised an exception: %s", e)
-        except SystemExit as e:
-            # Handle sys.exit calls (which raise SystemExit)
-            code_val = e.code if isinstance(e.code, int) or e.code else 0
-            if code_val != 0:
-                error_msg = f"Sandboxed code called sys.exit({code_val})"
-                if log:
-                    logger.warning(
-                        "Sandbox: code exited with non-zero status %s", code_val
-                    )
-            # For sys.exit(0), we treat it as normal termination (no error)
+    def __init__(self, name: str, func, root: str):
+        self.name = name
+        self.func = func
+        self.root = root
+        self.signature = inspect.signature(func)
 
-        # Clean up any blacklisted or internal entries in locals
-        exec_locals.pop("__builtins__", None)
-
-        # Collect only picklable locals for returning
-        safe_locals = {}
-        for var, val in exec_locals.items():
-            try:
-                pickle.dumps(val)  # test picklability
-                safe_locals[var] = val
-            except Exception:
-                safe_locals[var] = repr(val)  # fallback: use string representation
-
-        if log:
-            logger.info("Sandbox execution finished")
-
-        return safe_locals, error_msg
-
-    except Exception as e:
-        # Catch any unhandled exceptions in the worker process
-        if log:
-            logger.error(
-                "Unhandled exception in sandbox worker: %s", traceback.format_exc()
+    def _confine(self, value: str, link: bool = False) -> str:
+        if link and value.startswith("[[") and value.endswith("]]"):
+            value = value[2:-2]
+            if not value.endswith(".md"):
+                value += ".md"
+        resolved = os.path.realpath(os.path.join(self.root, value))
+        if not _is_within(resolved, self.root):
+            raise SandboxViolation(
+                f"Access to '{value}' is outside the memory directory."
             )
-        return None, f"Sandbox worker error: {str(e)}"
+        return resolved
+
+    def __call__(self, *args, **kwargs):
+        bound = self.signature.bind(*args, **kwargs)
+        for param, value in list(bound.arguments.items()):
+            is_link = param == "link_string"
+            if not (param.endswith("path") or is_link):
+                continue
+            if not isinstance(value, str):
+                raise SandboxViolation(f"{self.name}: '{param}' must be a string.")
+            if value == "" and param == "file_or_dir_path":
+                bound.arguments[param] = self.root
+                continue
+            bound.arguments[param] = self._confine(value, link=is_link)
+        return self.func(*bound.args, **bound.kwargs)
+
+
+class _Interpreter:
+    def __init__(self, tools: dict):
+        self.tools = tools
+        self.env: dict = {}
+
+    def run(self, code: str) -> None:
+        tree = ast.parse(code, mode="exec")
+        self._exec_block(tree.body)
+
+    def _exec_block(self, body):
+        for stmt in body:
+            self._exec(stmt)
+
+    def _exec(self, node):
+        if isinstance(node, ast.Expr):
+            self._eval(node.value)
+        elif isinstance(node, ast.Assign):
+            value = self._eval(node.value)
+            for target in node.targets:
+                self._assign(target, value)
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            op = _BIN_OPS.get(type(node.op))
+            if op is None:
+                raise SandboxViolation("Unsupported operator.")
+            current = self._lookup(node.target.id)
+            self._assign(node.target, self._binop(op, current, self._eval(node.value)))
+        elif isinstance(node, ast.If):
+            if self._eval(node.test):
+                self._exec_block(node.body)
+            else:
+                self._exec_block(node.orelse)
+        elif isinstance(node, ast.For):
+            self._for(node)
+        elif isinstance(node, ast.While):
+            self._while(node)
+        elif isinstance(node, ast.Try):
+            self._try(node)
+        elif isinstance(node, ast.Pass):
+            pass
+        elif isinstance(node, ast.Break):
+            raise _Break()
+        elif isinstance(node, ast.Continue):
+            raise _Continue()
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            raise SandboxViolation("Import statements are not allowed.")
+        else:
+            raise SandboxViolation(
+                f"Statement '{type(node).__name__}' is not allowed."
+            )
+
+    def _for(self, node):
+        iterations = 0
+        broke = False
+        for item in self._eval(node.iter):
+            iterations += 1
+            if iterations > MAX_LOOP_ITERATIONS:
+                raise SandboxViolation("Loop iteration limit exceeded.")
+            self._assign(node.target, item)
+            try:
+                self._exec_block(node.body)
+            except _Break:
+                broke = True
+                break
+            except _Continue:
+                continue
+        if not broke:
+            self._exec_block(node.orelse)
+
+    def _while(self, node):
+        iterations = 0
+        broke = False
+        while self._eval(node.test):
+            iterations += 1
+            if iterations > MAX_LOOP_ITERATIONS:
+                raise SandboxViolation("Loop iteration limit exceeded.")
+            try:
+                self._exec_block(node.body)
+            except _Break:
+                broke = True
+                break
+            except _Continue:
+                continue
+        if not broke:
+            self._exec_block(node.orelse)
+
+    def _try(self, node):
+        if node.finalbody:
+            raise SandboxViolation("'finally' is not allowed.")
+        try:
+            self._exec_block(node.body)
+        except (_Break, _Continue):
+            raise
+        except Exception as exc:
+            if not node.handlers:
+                raise
+            handler = node.handlers[0]
+            if handler.name:
+                self.env[handler.name] = f"{type(exc).__name__}: {exc}"
+            self._exec_block(handler.body)
+        else:
+            self._exec_block(node.orelse)
+
+    def _assign(self, target, value):
+        if isinstance(target, ast.Name):
+            self.env[target.id] = value
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            values = list(value)
+            if len(values) != len(target.elts):
+                raise ValueError("Unpacking length mismatch.")
+            for elt, item in zip(target.elts, values):
+                self._assign(elt, item)
+        elif isinstance(target, ast.Subscript):
+            container = self._eval(target.value)
+            if not isinstance(container, (list, dict)):
+                raise SandboxViolation("Item assignment is only allowed on lists and dicts.")
+            container[self._eval(target.slice)] = value
+        else:
+            raise SandboxViolation("Unsupported assignment target.")
+
+    def _lookup(self, name: str):
+        if name in self.env:
+            return self.env[name]
+        raise NameError(f"name '{name}' is not defined")
+
+    def _binop(self, op, left, right):
+        result = op(left, right)
+        if isinstance(result, (str, list, tuple)) and len(result) > MAX_SEQUENCE_LENGTH:
+            raise SandboxViolation("Result is too large.")
+        return result
+
+    def _eval(self, node):
+        if isinstance(node, ast.Constant):
+            if not isinstance(node.value, (str, int, float, bool, type(None))):
+                raise SandboxViolation("Unsupported literal.")
+            return node.value
+        if isinstance(node, ast.Name):
+            return self._lookup(node.id)
+        if isinstance(node, ast.JoinedStr):
+            return "".join(str(self._eval(v)) for v in node.values)
+        if isinstance(node, ast.FormattedValue):
+            value = self._eval(node.value)
+            if not isinstance(value, _DATA_TYPES):
+                raise SandboxViolation("Unsupported value in f-string.")
+            if node.conversion == ord("r"):
+                value = repr(value)
+            elif node.conversion == ord("s"):
+                value = str(value)
+            elif node.conversion == ord("a"):
+                value = ascii(value)
+            spec = self._eval(node.format_spec) if node.format_spec else ""
+            return format(value, spec)
+        if isinstance(node, ast.List):
+            return [self._eval(e) for e in node.elts]
+        if isinstance(node, ast.Tuple):
+            return tuple(self._eval(e) for e in node.elts)
+        if isinstance(node, ast.Set):
+            return {self._eval(e) for e in node.elts}
+        if isinstance(node, ast.Dict):
+            if any(k is None for k in node.keys):
+                raise SandboxViolation("Dict unpacking is not allowed.")
+            return {self._eval(k): self._eval(v) for k, v in zip(node.keys, node.values)}
+        if isinstance(node, ast.BinOp):
+            op = _BIN_OPS.get(type(node.op))
+            if op is None:
+                raise SandboxViolation("Unsupported operator.")
+            return self._binop(op, self._eval(node.left), self._eval(node.right))
+        if isinstance(node, ast.UnaryOp):
+            op = _UNARY_OPS.get(type(node.op))
+            if op is None:
+                raise SandboxViolation("Unsupported operator.")
+            return op(self._eval(node.operand))
+        if isinstance(node, ast.BoolOp):
+            if isinstance(node.op, ast.And):
+                result = True
+                for v in node.values:
+                    result = self._eval(v)
+                    if not result:
+                        return result
+                return result
+            result = False
+            for v in node.values:
+                result = self._eval(v)
+                if result:
+                    return result
+            return result
+        if isinstance(node, ast.Compare):
+            left = self._eval(node.left)
+            for op_node, comp in zip(node.ops, node.comparators):
+                right = self._eval(comp)
+                if not _CMP_OPS[type(op_node)](left, right):
+                    return False
+                left = right
+            return True
+        if isinstance(node, ast.IfExp):
+            return self._eval(node.body) if self._eval(node.test) else self._eval(node.orelse)
+        if isinstance(node, ast.Subscript):
+            container = self._eval(node.value)
+            if not isinstance(container, (str, list, tuple, dict)):
+                raise SandboxViolation("Subscript is only allowed on data values.")
+            return container[self._eval(node.slice)]
+        if isinstance(node, ast.Slice):
+            return slice(
+                self._eval(node.lower) if node.lower else None,
+                self._eval(node.upper) if node.upper else None,
+                self._eval(node.step) if node.step else None,
+            )
+        if isinstance(node, (ast.ListComp, ast.GeneratorExp)):
+            return self._comprehension(node)
+        if isinstance(node, ast.Call):
+            return self._call(node)
+        raise SandboxViolation(f"Expression '{type(node).__name__}' is not allowed.")
+
+    def _comprehension(self, node):
+        results = []
+        saved = dict(self.env)
+
+        def walk(generators):
+            if not generators:
+                results.append(self._eval(node.elt))
+                if len(results) > MAX_LOOP_ITERATIONS:
+                    raise SandboxViolation("Comprehension size limit exceeded.")
+                return
+            gen = generators[0]
+            if gen.is_async:
+                raise SandboxViolation("Async comprehensions are not allowed.")
+            for item in self._eval(gen.iter):
+                self._assign(gen.target, item)
+                if all(self._eval(cond) for cond in gen.ifs):
+                    walk(generators[1:])
+
+        try:
+            walk(node.generators)
+        finally:
+            self.env = saved
+        return results
+
+    def _call(self, node):
+        args = []
+        for a in node.args:
+            if isinstance(a, ast.Starred):
+                raise SandboxViolation("Star arguments are not allowed.")
+            args.append(self._eval(a))
+        kwargs = {}
+        for kw in node.keywords:
+            if kw.arg is None:
+                raise SandboxViolation("Keyword unpacking is not allowed.")
+            kwargs[kw.arg] = self._eval(kw.value)
+
+        func = node.func
+        if isinstance(func, ast.Name):
+            if func.id in self.tools:
+                return self.tools[func.id](*args, **kwargs)
+            if func.id == "print":
+                return None
+            if func.id in _SAFE_BUILTINS:
+                result = _SAFE_BUILTINS[func.id](*args, **kwargs)
+                if isinstance(result, (list, tuple)) and len(result) > MAX_SEQUENCE_LENGTH:
+                    raise SandboxViolation("Result is too large.")
+                return result
+            raise SandboxViolation(f"Call to '{func.id}' is not allowed.")
+        if isinstance(func, ast.Attribute):
+            obj = self._eval(func.value)
+            allowed = _SAFE_METHODS.get(type(obj), set())
+            if func.attr not in allowed:
+                raise SandboxViolation(
+                    f"Method '{func.attr}' is not allowed on {type(obj).__name__}."
+                )
+            return getattr(obj, func.attr)(*args, **kwargs)
+        raise SandboxViolation("Only direct calls to named functions are allowed.")
+
+
+def _to_json_safe(value):
+    try:
+        json.dumps(value)
+        return value
+    except (TypeError, ValueError):
+        return repr(value)
+
+
+def _load_tools(function_refs: dict, root: str) -> dict:
+    tools = {}
+    for name, ref in function_refs.items():
+        module_name, _, attr = ref.partition(":")
+        target = importlib.import_module(module_name)
+        for part in attr.split("."):
+            target = getattr(target, part)
+        if not callable(target):
+            continue
+        tools[name] = _MemoryTool(name, target, root)
+    return tools
+
+
+def _run_user_code(code: str, allowed_path: str, function_refs: dict) -> tuple[dict, str]:
+    """Interpret ``code`` against the memory functions and return (locals, error)."""
+    if not allowed_path:
+        return None, "Sandbox error: a memory directory is required."
+    root = os.path.realpath(allowed_path)
+    try:
+        os.chdir(root)
+    except OSError as e:
+        return None, f"Sandbox error: cannot enter memory directory: {e}"
+
+    interpreter = _Interpreter(_load_tools(function_refs, root))
+    error_msg = None
+    try:
+        interpreter.run(code)
+    except (_Break, _Continue):
+        error_msg = "Exception in sandboxed code:\nSyntaxError: 'break' or 'continue' outside loop"
+    except RecursionError:
+        error_msg = "Exception in sandboxed code:\nRecursionError: code is nested too deeply"
+    except Exception as e:
+        error_msg = f"Exception in sandboxed code:\n{type(e).__name__}: {e}"
+
+    safe_locals = {name: _to_json_safe(val) for name, val in interpreter.env.items()}
+    return safe_locals, error_msg
+
+
+def _function_refs(available_functions: dict, import_module: str, blacklist: list) -> dict:
+    refs = {}
+    if import_module:
+        module = importlib.import_module(import_module)
+        for name in dir(module):
+            if name.startswith("_"):
+                continue
+            attr = getattr(module, name)
+            if inspect.isfunction(attr) and attr.__module__ == module.__name__:
+                refs[name] = f"{module.__name__}:{attr.__qualname__}"
+    for name, func in (available_functions or {}).items():
+        if not inspect.isfunction(func) or "<locals>" in func.__qualname__:
+            raise ValueError(f"available function '{name}' must be a module-level function")
+        refs[name] = f"{func.__module__}:{func.__qualname__}"
+    for name in blacklist or []:
+        refs.pop(name, None)
+    return refs
 
 
 def execute_sandboxed_code(
@@ -209,123 +501,93 @@ def execute_sandboxed_code(
     log: bool = False,
 ) -> tuple[dict, str]:
     """
-    Execute the given Python code string in a sandboxed subprocess with specified restrictions.
+    Interpret a model-written Python block against the memory functions.
 
     Parameters:
-        code (str): The Python code to execute.
-        timeout (int): Maximum execution time in seconds for the sandboxed code (default 10 seconds).
-        allow_installs (bool): If True, allow installing missing packages via pip (default False).
+        code (str): The Python block. Only the restricted subset described in
+            this module is accepted; anything else returns an error.
+        timeout (int): Maximum execution time in seconds.
+        allow_installs (bool): Ignored. Model code cannot import modules.
         requirements_path (str): Path to a requirements.txt file to install before execution.
-        allowed_path (str): Directory path that the code is allowed to access for file I/O.
-                            File operations outside this path will be blocked. If None, no extra file restrictions are applied.
-        blacklist (list): List of names (builtins or module attributes) that are disallowed in the code.
-                          If the code uses any of these, it will be prevented or result in an error.
-        available_functions (dict): Dictionary of functions to make available in the sandboxed environment.
-                                   The keys are the function names, and the values are the function objects.
-        import_module (str): Name of a Python module to import and make all its functions available in the sandbox.
+        allowed_path (str): Memory directory. Path arguments of memory functions
+            must resolve inside it.
+        blacklist (list): Names of memory functions to withhold from the code.
+        available_functions (dict): Module-level functions to expose, by name.
+        import_module (str): Module whose public functions are exposed.
 
     Returns:
-        (dict, str): A tuple containing the dictionary of local variables from the executed code (or None on failure),
-                     and an error message (str) if an error/exception occurred, or None if execution was successful.
+        (dict, str): The variables the code assigned (or None on failure) and an
+        error message, or "" on success.
     """
-    # Step 1: If package installs are allowed, handle requirements and prepare environment
     if requirements_path:
-        if os.path.isfile(requirements_path):
-            logger.info(
-                "Installing packages from requirements file: %s", requirements_path
-            )
-            try:
-                subprocess.run(
-                    [sys.executable, "-m", "pip", "install", "-r", requirements_path],
-                    check=True,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            except Exception as e:
-                logger.error(
-                    "Failed to install requirements from %s: %s", requirements_path, e
-                )
-                # If requirements fail to install, we can choose to abort or continue. Here, abort execution.
-                return None, f"Failed to install requirements: {e}"
-        else:
+        if not os.path.isfile(requirements_path):
             logger.error("Requirements file %s not found.", requirements_path)
             return None, f"Requirements file not found: {requirements_path}"
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-r", requirements_path],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception as e:
+            logger.error("Failed to install requirements from %s: %s", requirements_path, e)
+            return None, f"Failed to install requirements: {e}"
 
-    # If a module name is provided, import it and add its functions to available_functions
     if isinstance(available_functions, str) and not import_module:
         import_module = available_functions
         available_functions = None
 
-    if import_module:
-        try:
-            module = importlib.import_module(import_module)
-            if available_functions is None:
-                available_functions = {}
-            for name in dir(module):
-                if not name.startswith("_"):
-                    attr = getattr(module, name)
-                    if callable(attr):
-                        available_functions[name] = attr
-        except ImportError as e:
-            logger.error(f"Failed to import module {import_module}: {e}")
-            return None, f"Failed to import module {import_module}: {e}"
+    try:
+        refs = _function_refs(available_functions, import_module, blacklist)
+    except (ImportError, ValueError) as e:
+        logger.error("Failed to prepare sandbox functions: %s", e)
+        return None, f"Failed to prepare sandbox functions: {e}"
 
-    # Step 2: Execute the code in a separate Python subprocess
-    params = {
-        "code": code,
-        "allow_installs": allow_installs,
-        "allowed_path": allowed_path,
-        "blacklist": blacklist or [],
-        "available_functions": available_functions or {},
-        "log": log,
-    }
-
-    env = os.environ.copy()
-    env["SANDBOX_PARAMS"] = base64.b64encode(pickle.dumps(params)).decode()
+    params = json.dumps(
+        {"code": code, "allowed_path": allowed_path, "functions": refs}
+    ).encode()
 
     try:
         result = subprocess.run(
             [sys.executable, "-m", "agent.engine"],
+            input=params,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=timeout,
-            env=env,
         )
     except subprocess.TimeoutExpired:
-        logger.error(
-            "Sandboxed code exceeded time limit of %d seconds; terminating.", timeout
-        )
+        logger.error("Sandboxed code exceeded time limit of %d seconds; terminating.", timeout)
         return None, f"TimeoutError: Code execution exceeded {timeout} seconds."
 
     if result.returncode != 0:
-        return None, result.stderr.decode().strip()
+        return None, result.stderr.decode(errors="replace").strip()
 
     try:
-        local_vars, error_msg = pickle.loads(result.stdout)
+        payload = json.loads(result.stdout.decode())
+        local_vars = payload["locals"]
+        error_msg = payload["error"]
     except Exception as e:
         return None, f"Failed to decode sandbox output: {e}"
 
-    if error_msg is None:
-        error_msg = ""
+    if local_vars is not None and not isinstance(local_vars, dict):
+        return None, "Failed to decode sandbox output: unexpected locals"
+    if error_msg is not None and not isinstance(error_msg, str):
+        return None, "Failed to decode sandbox output: unexpected error"
 
-    return local_vars, error_msg
+    return local_vars, error_msg or ""
 
 
 def _subprocess_entry() -> None:
-    """Entry point for sandbox subprocess."""
-    params_b64 = os.environ.get("SANDBOX_PARAMS")
-    if not params_b64:
-        sys.exit(1)
-    params = pickle.loads(base64.b64decode(params_b64))
+    """Entry point for the sandbox subprocess."""
+    params = json.loads(sys.stdin.buffer.read().decode())
+    out = sys.stdout
+    sys.stdout = sys.stderr
     locals_dict, error = _run_user_code(
-        params["code"],
-        params.get("allow_installs", False),
-        params.get("allowed_path"),
-        params.get("blacklist", []),
-        params.get("available_functions", {}),
-        params.get("log", False),
+        params["code"], params.get("allowed_path"), params.get("functions", {})
     )
-    sys.stdout.buffer.write(pickle.dumps((locals_dict, error)))
+    out.write(json.dumps({"locals": locals_dict, "error": error}))
+    out.flush()
 
 
 if __name__ == "__main__":
