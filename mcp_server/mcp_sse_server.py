@@ -9,7 +9,7 @@ import json
 import os
 import sys
 from typing import Dict, Any, Optional
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, Response
 from sse_starlette.sse import EventSourceResponse
@@ -32,6 +32,7 @@ except Exception as e:
 # Import agent components for fallback
 import platform
 from agent import Agent
+from mcp_server.http_auth import BIND_HOST, CORS_OPTIONS, require_bearer_token, warn_if_token_missing
 
 IS_DARWIN = platform.system() == "Darwin"
 FILTERS_PATH = os.path.join(REPO_ROOT, ".filters")
@@ -118,13 +119,7 @@ class MCPSSEServer:
     
     def setup_middleware(self):
         """Setup CORS middleware."""
-        self.app.add_middleware(
-            CORSMiddleware,
-            allow_origins=["*"],
-            allow_credentials=True,
-            allow_methods=["*"],
-            allow_headers=["*"],
-        )
+        self.app.add_middleware(CORSMiddleware, **CORS_OPTIONS)
     
     def setup_routes(self):
         """Setup SSE MCP routes."""
@@ -141,7 +136,7 @@ class MCPSSEServer:
         async def root_head():
             return Response(status_code=200)
         
-        @self.app.get("/sse")
+        @self.app.get("/sse", dependencies=[Depends(require_bearer_token)])
         async def sse_endpoint(request: Request):
             """Server-Sent Events endpoint for MCP."""
             
@@ -182,7 +177,7 @@ class MCPSSEServer:
             
             return EventSourceResponse(event_publisher())
         
-        @self.app.post("/message")
+        @self.app.post("/message", dependencies=[Depends(require_bearer_token)])
         async def handle_message(request: Request):
             """Handle MCP messages via POST."""
             try:
@@ -289,7 +284,7 @@ class MCPSSEServer:
 
         # Some MCP clients POST JSON-RPC messages to the same path as the SSE stream.
         # Mirror the /message handler at /sse to avoid 405s when clients POST /sse.
-        @self.app.post("/sse")
+        @self.app.post("/sse", dependencies=[Depends(require_bearer_token)])
         async def sse_post(request: Request):
             return await handle_message(request)
 
@@ -309,6 +304,8 @@ if __name__ == "__main__":
     print("  1. ngrok http 8082")
     print("  2. Use: https://your-url.ngrok.io/sse")
     print("  3. Protocol: SSE")
+    print("  4. Authentication: bearer token = the value of MEM_AGENT_HTTP_TOKEN")
     print()
+    warn_if_token_missing()
     
-    uvicorn.run(app, host="0.0.0.0", port=8082, log_level="info")
+    uvicorn.run(app, host=BIND_HOST, port=8082, log_level="info")
