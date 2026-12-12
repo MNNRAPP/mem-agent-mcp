@@ -1,5 +1,8 @@
 import builtins
+import contextlib
+import errno
 import importlib
+import io
 import logging
 import os
 import sys
@@ -14,6 +17,185 @@ from agent.settings import SANDBOX_TIMEOUT
 # Configure a logger for the sandbox (in real use, configure handlers/level as needed)
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)  # or DEBUG for more verbosity
+
+
+def _install_file_guards(allowed_path: str) -> None:
+    """
+    Confine open, os.open, truncate, remove/unlink, rename/replace, mkdir, rmdir and
+    link to allowed_path.
+
+    The memory root is opened once and every path is walked from that descriptor one
+    component at a time with O_NOFOLLOW, and the operation is then performed relative
+    to the directory descriptor that walk produced. The object that passed the check is
+    the object acted on, and symlinks are never followed, so neither a sibling directory
+    sharing the root's name prefix nor a symlink (even one swapped mid-call) can escape.
+    """
+    root_real = os.path.realpath(allowed_path)
+    root_abs = os.path.abspath(allowed_path)
+    root_fd = os.open(root_real, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.chdir(root_real)
+    except Exception as e:
+        logger.warning("Could not change working directory to %s: %s", root_real, e)
+
+    sep = os.sep
+    roots = [r.rstrip(sep) for r in dict.fromkeys((root_real, root_abs))]
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+    # Captured up front so sandboxed code cannot swap them out from under the guards.
+    _os_open, _os_close, _getcwd = os.open, os.close, os.getcwd
+    _fspath, _fsdecode = os.fspath, os.fsdecode
+    _isabs, _join, _normpath = os.path.isabs, os.path.join, os.path.normpath
+    _unlink, _rename, _replace = os.unlink, os.rename, os.replace
+    _mkdir, _rmdir, _link = os.mkdir, os.rmdir, os.link
+    _ftruncate = os.ftruncate
+    _orig_open = builtins.open
+
+    def _deny(path):
+        return PermissionError(f"Access to '{path}' is denied by sandbox.")
+
+    def _relative_parts(path):
+        if path is None or isinstance(path, (int, bool)):
+            raise _deny(path)
+        text = _fspath(path)
+        if isinstance(text, bytes):
+            text = _fsdecode(text)
+        if not _isabs(text):
+            text = _join(_getcwd(), text)
+        text = _normpath(text)
+        for root in roots:
+            if text == root or text == root + sep:
+                return []
+            if text.startswith(root + sep):
+                return text[len(root) + 1 :].split(sep)
+        raise _deny(text)
+
+    @contextlib.contextmanager
+    def _parent_dir(path):
+        """Yield (dir_fd, name) for path, refusing the root itself and any symlink."""
+        parts = _relative_parts(path)
+        if not parts:
+            raise _deny(path)
+        fd = root_fd
+        try:
+            for part in parts[:-1]:
+                try:
+                    next_fd = _os_open(part, dir_flags, dir_fd=fd)
+                except OSError as e:
+                    if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise _deny(path) from None
+                    raise
+                if fd != root_fd:
+                    _os_close(fd)
+                fd = next_fd
+            yield fd, parts[-1]
+        finally:
+            if fd != root_fd:
+                _os_close(fd)
+
+    def _no_dir_fd(*fds):
+        if any(fd is not None for fd in fds):
+            raise PermissionError("dir_fd arguments are denied by sandbox.")
+
+    def secure_open(
+        file,
+        mode="r",
+        buffering=-1,
+        encoding=None,
+        errors=None,
+        newline=None,
+        closefd=True,
+        opener=None,
+    ):
+        if not isinstance(mode, str):
+            raise TypeError(f"open() argument 'mode' must be str, not {type(mode).__name__}")
+        if "+" in mode:
+            flags = os.O_RDWR
+        elif any(c in mode for c in "wax"):
+            flags = os.O_WRONLY
+        else:
+            flags = os.O_RDONLY
+        if "w" in mode:
+            flags |= os.O_CREAT | os.O_TRUNC
+        if "a" in mode:
+            flags |= os.O_CREAT | os.O_APPEND
+        if "x" in mode:
+            flags |= os.O_CREAT | os.O_EXCL
+        flags |= os.O_NOFOLLOW | os.O_CLOEXEC
+
+        with _parent_dir(file) as (dir_fd, name):
+            try:
+                fd = _os_open(name, flags, 0o666, dir_fd=dir_fd)
+            except OSError as e:
+                if e.errno == errno.ELOOP:
+                    raise _deny(file) from None
+                raise
+        try:
+            return _orig_open(fd, mode, buffering, encoding, errors, newline, closefd=True)
+        except BaseException:
+            _os_close(fd)
+            raise
+
+    def secure_os_open(path, flags, mode=0o777, *, dir_fd=None):
+        _no_dir_fd(dir_fd)
+        with _parent_dir(path) as (parent_fd, name):
+            try:
+                return _os_open(name, flags | os.O_NOFOLLOW, mode, dir_fd=parent_fd)
+            except OSError as e:
+                if e.errno == errno.ELOOP:
+                    raise _deny(path) from None
+                raise
+
+    def secure_truncate(path, length):
+        if isinstance(path, int) and not isinstance(path, bool):
+            return _ftruncate(path, length)
+        fd = secure_os_open(path, os.O_WRONLY | os.O_CLOEXEC)
+        try:
+            return _ftruncate(fd, length)
+        finally:
+            _os_close(fd)
+
+    def secure_remove(path, *, dir_fd=None):
+        _no_dir_fd(dir_fd)
+        with _parent_dir(path) as (parent_fd, name):
+            return _unlink(name, dir_fd=parent_fd)
+
+    def _two_path(op):
+        def wrapper(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+            _no_dir_fd(src_dir_fd, dst_dir_fd)
+            with _parent_dir(src) as (sfd, sname), _parent_dir(dst) as (dfd, dname):
+                return op(sname, dname, src_dir_fd=sfd, dst_dir_fd=dfd)
+
+        return wrapper
+
+    def secure_link(src, dst, *, src_dir_fd=None, dst_dir_fd=None, follow_symlinks=True):
+        _no_dir_fd(src_dir_fd, dst_dir_fd)
+        with _parent_dir(src) as (sfd, sname), _parent_dir(dst) as (dfd, dname):
+            return _link(
+                sname, dname, src_dir_fd=sfd, dst_dir_fd=dfd, follow_symlinks=False
+            )
+
+    def secure_mkdir(path, mode=0o777, *, dir_fd=None):
+        _no_dir_fd(dir_fd)
+        with _parent_dir(path) as (parent_fd, name):
+            return _mkdir(name, mode, dir_fd=parent_fd)
+
+    def secure_rmdir(path, *, dir_fd=None):
+        _no_dir_fd(dir_fd)
+        with _parent_dir(path) as (parent_fd, name):
+            return _rmdir(name, dir_fd=parent_fd)
+
+    builtins.open = secure_open
+    io.open = secure_open
+    os.open = secure_os_open
+    os.truncate = secure_truncate
+    os.remove = secure_remove
+    os.unlink = secure_remove
+    os.rename = _two_path(_rename)
+    os.replace = _two_path(_replace)
+    os.link = secure_link
+    os.mkdir = secure_mkdir
+    os.rmdir = secure_rmdir
 
 
 def _run_user_code(
@@ -31,58 +213,7 @@ def _run_user_code(
     try:
         # Optional: apply working directory and file access restriction
         if allowed_path:
-            allowed = os.path.abspath(allowed_path)
-            try:
-                os.chdir(allowed)  # Change working dir to the allowed_path
-            except Exception as e:
-                # If we cannot chdir, log but continue (the open wrapper will still enforce path)
-                logger.warning(
-                    "Could not change working directory to %s: %s", allowed, e
-                )
-            # Wrap builtins.open to restrict file access
-            orig_open = builtins.open
-
-            def secure_open(file, *args, **kwargs):
-                """Open that restricts file access to allowed_path."""
-                # If file is a file object or path-like, get its string path
-                path = (
-                    file if isinstance(file, str) else getattr(file, "name", str(file))
-                )
-                full_path = os.path.abspath(path if path is not None else "")
-                if not full_path.startswith(allowed):
-                    raise PermissionError(
-                        f"Access to '{full_path}' is denied by sandbox."
-                    )
-                return orig_open(file, *args, **kwargs)
-
-            builtins.open = secure_open
-
-            # Optionally, restrict other file-related functions (remove, rename, etc.) similarly
-            # We'll patch a couple of common ones as an example:
-            orig_remove = os.remove
-
-            def secure_remove(path, *args, **kwargs):
-                full_path = os.path.abspath(path)
-                if not full_path.startswith(allowed):
-                    raise PermissionError(
-                        f"Removal of '{full_path}' is denied by sandbox."
-                    )
-                return orig_remove(path, *args, **kwargs)
-
-            os.remove = secure_remove
-
-            orig_rename = os.rename
-
-            def secure_rename(src, dst, *args, **kwargs):
-                full_src = os.path.abspath(src)
-                full_dst = os.path.abspath(dst)
-                if not full_src.startswith(allowed) or not full_dst.startswith(allowed):
-                    raise PermissionError(
-                        "Rename operation outside allowed path is denied by sandbox."
-                    )
-                return orig_rename(src, dst, *args, **kwargs)
-
-            os.rename = secure_rename
+            _install_file_guards(allowed_path)
 
         # Apply blacklist restrictions by removing or disabling blacklisted builtins or attributes
         if blacklist:
