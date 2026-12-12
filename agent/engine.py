@@ -7,6 +7,7 @@ import traceback
 import types
 import pickle
 import subprocess
+import threading
 import base64
 
 from agent.settings import SANDBOX_TIMEOUT
@@ -14,6 +15,122 @@ from agent.settings import SANDBOX_TIMEOUT
 # Configure a logger for the sandbox (in real use, configure handlers/level as needed)
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)  # or DEBUG for more verbosity
+
+
+class SandboxAccessError(Exception):
+    """Raised for paths outside the sandbox.
+
+    Deliberately not an OSError, so helpers such as os.walk or os.path.exists
+    cannot swallow it and report an answer that depends on the outside path.
+    """
+
+
+_guard_state = threading.local()
+
+_SINGLE_PATH_FUNCS = (
+    "stat", "lstat", "open", "listdir", "scandir", "mkdir", "rmdir", "remove",
+    "unlink", "chdir", "access", "chmod", "lchmod", "chown", "lchown", "chflags",
+    "lchflags", "utime", "truncate", "readlink", "mkfifo", "mknod", "statvfs",
+    "pathconf", "getxattr", "listxattr", "setxattr", "removexattr", "chroot",
+)
+_TWO_PATH_FUNCS = ("rename", "replace")
+_DENIED_FUNCS = (
+    "link", "symlink", "system", "popen", "fork", "forkpty", "posix_spawn",
+    "posix_spawnp", "execv", "execve", "execl", "execle", "execlp", "execlpe",
+    "execvp", "execvpe", "spawnv", "spawnve", "spawnl", "spawnle", "spawnlp",
+    "spawnlpe", "spawnvp", "spawnvpe", "fwalk",
+)
+_DENIED_MODULES = (
+    "subprocess", "_posixsubprocess", "ctypes", "_ctypes", "multiprocessing",
+    "pty", "_winapi", "nt",
+)
+_DIR_FD_KWARGS = ("dir_fd", "src_dir_fd", "dst_dir_fd")
+
+
+def _deny(_name):
+    raise SandboxAccessError("Access to this path is denied by sandbox.")
+
+
+def _path_is_inside(root: str, path) -> bool:
+    if isinstance(path, int) and not isinstance(path, bool):
+        return True
+    try:
+        path = os.fsdecode(os.fspath(path))
+    except TypeError:
+        return False
+    _guard_state.active = True
+    try:
+        real = os.path.realpath(path)
+    finally:
+        _guard_state.active = False
+    return real == root or real.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def _guard(orig, root: str, positions, keywords, default=None):
+    def guarded(*args, **kwargs):
+        if getattr(_guard_state, "active", False):
+            return orig(*args, **kwargs)
+        if any(kwargs.get(k) is not None for k in _DIR_FD_KWARGS):
+            _deny(orig.__name__)
+        paths = [args[i] for i in positions if i < len(args)]
+        paths += [kwargs[k] for k in keywords if k in kwargs]
+        if not paths and default is not None:
+            paths = [default]
+        for path in paths:
+            if not _path_is_inside(root, path):
+                _deny(orig.__name__)
+        return orig(*args, **kwargs)
+
+    guarded.__name__ = getattr(orig, "__name__", "guarded")
+    return guarded
+
+
+def _install_path_guards(root: str) -> None:
+    """Confine path-taking os/io calls made by sandboxed code to root."""
+    import io
+    import posix
+
+    modules = (os, posix)
+    for name in _SINGLE_PATH_FUNCS:
+        orig = getattr(os, name, None)
+        if orig is None:
+            continue
+        default = "." if name in ("listdir", "scandir") else None
+        guarded = _guard(orig, root, (0,), ("path",), default)
+        for module in modules:
+            if hasattr(module, name):
+                setattr(module, name, guarded)
+    for name in _TWO_PATH_FUNCS:
+        orig = getattr(os, name, None)
+        if orig is None:
+            continue
+        guarded = _guard(orig, root, (0, 1), ("src", "dst"))
+        for module in modules:
+            if hasattr(module, name):
+                setattr(module, name, guarded)
+    for name in _DENIED_FUNCS:
+        for module in modules:
+            if hasattr(module, name):
+                setattr(module, name, lambda *a, _n=name, **k: _deny(_n))
+
+    guarded_open = _guard(io.open, root, (0,), ("file",))
+    builtins.open = guarded_open
+    io.open = guarded_open
+    try:
+        import _io
+
+        _io.open = guarded_open
+    except ImportError:
+        pass
+
+    orig_import = builtins.__import__
+
+    def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if level == 0 and name.split(".")[0] in _DENIED_MODULES:
+            raise ImportError(f"Import of '{name}' is denied by sandbox.")
+        return orig_import(name, globals, locals, fromlist, level)
+
+    builtins.__import__ = guarded_import
 
 
 def _run_user_code(
@@ -31,58 +148,18 @@ def _run_user_code(
     try:
         # Optional: apply working directory and file access restriction
         if allowed_path:
-            allowed = os.path.abspath(allowed_path)
+            allowed = os.path.realpath(allowed_path)
             try:
                 os.chdir(allowed)  # Change working dir to the allowed_path
             except Exception as e:
-                # If we cannot chdir, log but continue (the open wrapper will still enforce path)
                 logger.warning(
                     "Could not change working directory to %s: %s", allowed, e
                 )
-            # Wrap builtins.open to restrict file access
-            orig_open = builtins.open
-
-            def secure_open(file, *args, **kwargs):
-                """Open that restricts file access to allowed_path."""
-                # If file is a file object or path-like, get its string path
-                path = (
-                    file if isinstance(file, str) else getattr(file, "name", str(file))
-                )
-                full_path = os.path.abspath(path if path is not None else "")
-                if not full_path.startswith(allowed):
-                    raise PermissionError(
-                        f"Access to '{full_path}' is denied by sandbox."
-                    )
-                return orig_open(file, *args, **kwargs)
-
-            builtins.open = secure_open
-
-            # Optionally, restrict other file-related functions (remove, rename, etc.) similarly
-            # We'll patch a couple of common ones as an example:
-            orig_remove = os.remove
-
-            def secure_remove(path, *args, **kwargs):
-                full_path = os.path.abspath(path)
-                if not full_path.startswith(allowed):
-                    raise PermissionError(
-                        f"Removal of '{full_path}' is denied by sandbox."
-                    )
-                return orig_remove(path, *args, **kwargs)
-
-            os.remove = secure_remove
-
-            orig_rename = os.rename
-
-            def secure_rename(src, dst, *args, **kwargs):
-                full_src = os.path.abspath(src)
-                full_dst = os.path.abspath(dst)
-                if not full_src.startswith(allowed) or not full_dst.startswith(allowed):
-                    raise PermissionError(
-                        "Rename operation outside allowed path is denied by sandbox."
-                    )
-                return orig_rename(src, dst, *args, **kwargs)
-
-            os.rename = secure_rename
+            try:
+                importlib.import_module("agent.tools")._configure_root(allowed)
+            except Exception as e:
+                logger.warning("Could not bind memory tools to %s: %s", allowed, e)
+            _install_path_guards(allowed)
 
         # Apply blacklist restrictions by removing or disabling blacklisted builtins or attributes
         if blacklist:
